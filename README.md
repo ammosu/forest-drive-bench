@@ -35,4 +35,5 @@ harness/collect.sh gpt-6.3-astra-persistent   # 把原始碼收進 runs/
 - 工作目錄預設在 repo 外（`~/forest-drive-runs/<名稱>`），避免模型讀到其他模型的作品。
 - 成片影片放在各執行的 [GitHub Release](https://github.com/ammosu/forest-drive-bench/releases)。
 - 影片、中間影格和代理的對話紀錄（`out/`、`build/`、`logs/`）不進 git。
+- Claude Code：`harness/run-claude.sh <模型>`。`claude -p` 在模型結束回合就停，腳本會用 `--resume` 接回同一段對話、只告訴它剩多少時間，續跑到 6 小時截止（模擬 codex 的 persistent）；`AGENTS.md` 去掉 codex 沙箱那行後當 system prompt 帶入。
 - 換其他代理時，照 `run-codex.sh` 另寫一支啟動腳本，prompt 和 `AGENTS.md` 保持不變。
