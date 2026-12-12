@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// 材質用前擋的實際曲面座標，表面塵粒和雨刷弧線會隨眼點產生視差。
+layout(binding=25,rgba8)uniform writeonly image2D dustMap;
+vec2 spot(vec2 p,float freq,float chance,float size,uint salt){
+    vec2 cell=p*freq;
+    uint seed=h2(ivec2(floor(cell)))^salt;
+    float density=hashf(seed+934u);
+    if(density>chance)return vec2(0);
+    vec2 q=fract(cell)-(.146+.707*hash2(seed));
+    vec3 random=hash3(seed+7301u);
+    vec2 uv=rot(random.x*TAU)*q;
+    uv.x*=.6+.8*random.y;
+    float r=size*(.35+random.z*random.z);
+    float a=length(uv)/r;
+    float width=max(.14,.00031*freq/r);
+    float value=ss(1.+width,1.-width,a);
+    float edge=bell(a,.96,.082+width*.61);
+    return vec2(value,edge)*(.43+.57*hashf(seed+532u))*ss(.2,1.,1./width);
+}
+vec2 blade(vec2 p,float len,float scale){
+    float radius=length(p);
+    float w=radius+.00024*n2(p*64.);
+    float sweep=ss(-.005,.025,p.y+.046)*ss(.163,.019,p.x-.17*p.y);
+    float clean=ss(len+.006,len-.004,radius)*sweep*ss(.024,.113,radius);
+    float angular=atan(p.y,-p.x);
+    float a=n2(vec2(angular*.72+scale,w*138.))*.65+n2(vec2(angular*1.73,w*823.))*.42;
+    float groove=ss(.44,.84,a)*clean;
+    float edge=(bell(w,len+.004,.0019)+.5*bell(w,len+.009,.0024))*sweep;
+    return vec2(clean,.63*groove+.48*edge);
+}
+void main(){
+    START_PIXEL;
+    vec2 uv=(vec2(pix)+.5)/vec2(pc.size);
+    vec2 p=uv*vec2(1.64,.846);
+    vec2 a=blade(p-vec2(.787,.004),.755,34.);
+    vec2 b=blade(p-vec2(1.496,.021),.674,19.);
+    float edge=1.-max(a.x,b.x);
+    float dust=fbm(p*9.41,4,.51);
+    float haze=.163+.12*dust+.052*n2(p*104.)+.34*edge;
+    float abrasion=max(a.y,b.y*.83)*sat(.72+dust*.48);
+    vec2 tiny=spot(p,111.,.176,.073,31883u);
+    vec2 pollen=spot(p,42.,.235,.057,13104u);
+    vec2 heavy=spot(p,19.12,.19,.051,543u);
+    vec2 scale=spot(p,23.65,.209,.093,66854u);
+    float pin=tiny.x*.76+pollen.x*.59+heavy.x*.26;
+    float crust=tiny.y*.26+pollen.y*.55+heavy.y*.64+scale.y*.44;
+    float milk=scale.x*.083+haze+.08*heavy.x;
+    float g=sat((.68+edge*.32+max(-.07,dust*.126)));
+    imageStore(dustMap,pix,vec4(pin*g,milk,(pin+.41*crust)*g,abrasion));
+}

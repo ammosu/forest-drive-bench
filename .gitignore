@@ -1,0 +1,8 @@
+**/out/
+**/build/
+**/logs/
+**/target/
+__pycache__/
+*.mp4
+*.wav
+*.rgb48

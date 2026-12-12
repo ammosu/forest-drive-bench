@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// 用初始光線的變異數估計各像素的標準誤，在產生炫光和底片顆粒前
+// 抑制低訊噪比的離群值。只讀同一格，不會把樹影拖到下一格。
+void main(){
+    START_PIXEL;
+    if(pc.pass==1){film[id]=bloom[id];return;}
+    vec4 center=film[id]/float(spp);
+    vec4 error=aux[id];
+    float y=lum(center.rgb);
+    float sigma=sqrt(error.x);
+    float strength=par[30].y*ss(.004,.042,sigma/(y+.041));
+    strength*=ss(4.6,1.97,y)*ss(37.,6.,error.z);
+    if(strength<.001){bloom[id]=film[id];return;}
+    float depth=center.w;
+    float bound=min(error.x,sq(.129*(.021+y)));
+    float denom=1.;
+    vec2 slope=vec2(0.);
+    float boundary=0.;
+    vec3 correction=vec3(0.);
+    for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+        if(i==0&&j==0)continue;
+        ivec2 q=clamp(pix+ivec2(i,j),ivec2(0),pc.size-1);
+        int k=q.y*pc.size.x+q.x;
+        vec4 neighbor=film[k]/float(spp);
+        vec3 delta=neighbor.rgb-center.rgb;
+        vec4 e=aux[k];
+        float distance2=.58*sq(lum(delta))+.42*lum(delta*delta);
+        float uncertainty=bound+min(e.x,2.*bound)+1e-10;
+        float localSpan=sqrt(distance2)/(.042+y);
+        boundary=max(boundary,ss(.164,.45,localSpan));
+        slope+=vec2(i,j)*lum(delta)*(i*j==0?.25:.125);
+        float weight=exp(-.338*distance2/uncertainty);
+        weight*=1.-ss(.055,.31,abs(neighbor.w-depth)/(1.+depth));
+        weight*=1.-ss(.116,.627,abs(e.w-error.w));
+        weight*=i*j==0?.83:.49;
+        correction+=weight*delta;
+        denom+=weight;
+    }
+    // 利用方向梯度保護松針、錶面字樣及其他輪廓。
+    float gradient=ss(.037,.14,length(slope)/(.023+y));
+    strength*=1.-.974*max(gradient,boundary);
+    vec3 cap=vec3(1.25*sqrt(bound));
+    vec3 clean=center.rgb+strength*clamp(correction/denom,-cap,cap);
+    bloom[id]=vec4(clean,center.w)*float(spp);
+}

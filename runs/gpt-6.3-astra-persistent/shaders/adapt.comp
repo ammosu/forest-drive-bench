@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// 用初始樣本的線性二階矩與顯示曲線斜率估計觀眾實際看到的雜訊。
+// 以 8×8 小區域共同決定樣本數，降低單點過早停止對光源亮度的偏差。
+shared vec4 work[64];
+void main(){
+    ivec2 q=pixel();
+    uint k=gl_LocalInvocationIndex;
+    int block=budgetIndex(q);
+    bool valid=all(lessThan(q,pc.size));
+    int id=q.x+q.y*pc.size.x;
+    if(pc.pass==1){
+        if(valid){
+            float count=min(float(pc.samp),bloom[block].x);
+            film[id]*=float(spp)/count;
+            aux[id].x/=count;
+        }
+        return;
+    }
+    vec4 stat=vec4(0.);
+    if(valid){
+        vec3 color=film[id].rgb/pc.samp;
+        vec4 sum=aux[id];
+        float y=lum(color);
+        float variance=(.806*(sum.x/pc.samp-y*y)+.194*(sum.z/pc.samp-lum(color*color)));
+        aux[id]=vec4(max(0.,variance),y,sum.y,sum.w/pc.samp);
+        float v=pow(max(.0001,y*exposure*.738),.856);
+        float grad=.903*v*.318/(sq(v+.318)*max(.002,y));
+        float est=max(0.,variance)*sq(grad*255./noiseTarget);
+        float peak=ss(3.,32.,sum.y);
+        float road=ss(.18,.71,sum.w/pc.samp)*min(178.,.349*float(spp));
+        float amount=clamp(est,road,float(spp));
+        stat=vec4(amount,amount,peak,1.);
+    }
+    work[k]=stat;
+    barrier();
+    for(int stride=32;stride>0;stride>>=1){
+        if(k<stride){
+            vec4 a=work[k],b=work[k+stride];
+            work[k]=vec4(a.x+b.x,max(a.yz,b.yz),a.w+b.w);
+        }
+        barrier();
+    }
+    if(k==0){
+        vec4 s=work[0];
+        float requested=max(s.z*float(spp),1.28*s.x/max(s.w,1.)+.158*s.y);
+        float count=clamp(ceil(requested/32.)*32.,float(pc.samp),float(spp));
+        bloom[block]=vec4(count,s.x/s.w,s.z,s.w);
+    }
+}

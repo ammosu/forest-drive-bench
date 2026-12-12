@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "optics.glsl"
+#include "lens.glsl"
+vec3 tone(vec3 c){
+    c=max(c,vec3(0.));
+    // 負片反應曲線與印片時的暖色亮部、冷調暗部
+    float y=lum(c);
+    vec3 white=vec3(.997,1.012,1.023);
+    vec3 v=pow(c*white,vec3(.889));
+    vec3 f=v/(v+vec3(.309));
+    f=f*1.062-.017;
+    float value=lum(f);
+    float strength=.966+.072*ss(.12,.63,value);
+    vec3 color=mix(vec3(value),f,strength);
+    float shadows=exp(-y*7.3);
+    color+=vec3(.019,.029,.044)*shadows;
+    float low=ss(.023,.142,value)*ss(.523,.19,value);
+    float hot=ss(.508,.915,value);
+    color+=vec3(-.011,.006,.014)*low;
+    color+=vec3(.001,-.004,-.014)*hot;
+    return sat(max(vec3(.012,.019,.027),color));
+}
+void main(){
+    START_PIXEL;
+    vec2 p=vec2(pix)+.5;
+    vec2 q=screen(p);
+    float r=dot(q,q);
+    vec2 pp=.5*dims+(p-.5*dims)*(.974+vec2(.018,.016)*r);
+    vec2 offset=q*vec2(1,-1)*(.29+.54*r)*dims.x/2870.;
+    vec3 rgb=rawAt(pp).rgb;
+    rgb.r=rawAt(pp+offset).r;
+    rgb.b=rawAt(pp-offset*.84).b;
+    if(debugMode!=3){
+        // 只復原中等尺度的邊緣，避免把孤立的高光變成一圈暗邊。
+        float src=lum(rgb);
+        float local=lum(radial(pp,1));
+        float nearby=lum(glowTap(pp,.00193));
+        float region=lum(glowTap(pp,.0103));
+        float small=(src-local)/(.083+src+local);
+        float fine=(local-nearby)/(.076+local+nearby);
+        float med=(nearby-region)/(.107+nearby+region);
+        float gain=clamp(.174*small+.124*fine+.071*med,-.066,.131);
+        gain*=1.-ss(1.15,6.13,max(max(local,src),nearby));
+        rgb=optical(pp,rgb*(1.+gain));
+    }
+    vec3 c=tone(rgb*(exposure*.86)/(1.+.38*r+.081*r*r));
+    float x=lum(c);
+    vec3 grain=hash3(h2(pix)^(uint(frameId)*0xa8f3945du))-.5;
+    float noise=dot(grain,vec3(.74,.85,.64));
+    c+=(noise+.25*grain)*(.0038+.007*sqrt(max(0.,4.*x*(1.-x))));
+    c=sat(c);
+    outputPix[id]=uvec2(packUnorm2x16(c.rg),packUnorm2x16(vec2(c.b,1.)));
+}

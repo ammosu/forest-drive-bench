@@ -1,0 +1,152 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// 大氣中的距離單位是公里
+const float RE=6360.;
+const float RT=6450.;
+const vec3 rayleigh=vec3(.005802,.013558,.03310);
+const vec3 mie=vec3(.0118,.0110,.0103);
+const vec3 ozone=vec3(.00060,.00176,.000085);
+const vec3 solarFlux=vec3(29.8,29.05,28.03);
+float exitAtm(vec3 p,vec3 d){
+    float a=dot(d,p);return sqrt(max(0.,a*a+RT*RT-dot(p,p)))-a;
+}
+vec3 densityAt(vec3 p){
+    float h=max(0.,length(p)-RE);
+    return vec3(exp(-h*.125),exp(-h*.83),max(0.,1.-abs(h-25.)/15.));
+}
+vec3 depth(vec3 density){return density.x*rayleigh+density.y*mie*1.075+density.z*ozone;}
+vec3 sunAt(vec3 p){
+    vec3 od=vec3(0);
+    float stepLen=exitAtm(p,sunDir)/10.;
+    for(int i=0;i<10;i++){
+        float a=float(i)*.1,b=a+.1;
+        od+=densityAt(p+sunDir*((a*a+b*b)*5.*stepLen))*((b*b-a*a)*10.*stepLen);
+    }
+    return exp(-depth(od));
+}
+float hg(float mu,float g){
+    float s=1.+g*g-2.*g*mu;return .07957747*(1.-g*g)/(s*sqrt(s));
+}
+vec3 atmosphere(vec3 dir){
+    vec3 p=vec3(0,RE+1.23,0);
+    vec3 d=normalize(vec3(dir.x,max(dir.y,.0015),dir.z));
+    float m=dot(d,sunDir);
+    float pr=.0596831*(1.+m*m),pm=.84*hg(m,.78)+.16*hg(m,.93);
+    vec3 radiance=vec3(0),T=vec3(1.);
+    float limit=exitAtm(p,d);
+    for(int i=0;i<32;i++){
+        float a=float(i)/32.,b=a+1./32.;
+        vec3 q=p+d*(limit*.5*(a*a+b*b));
+        vec3 rho=densityAt(q);
+        float dt=(b*b-a*a)*limit;
+        vec3 sigma=depth(rho);
+        vec3 dr=exp(-sigma*dt);
+        vec3 S=(rayleigh*rho.x*pr+mie*rho.y*pm)*sunAt(q)*solarFlux;
+        vec3 multiple=(rayleigh*rho.x+mie*rho.y)*vec3(.159,.216,.305);
+        radiance+=T*(S+multiple)*(1.-dr)/max(sigma,vec3(1.e-7));
+        T*=dr;
+    }
+    return radiance;
+}
+// 高空薄卷雲的剪切流場
+float cirrus(vec2 p){
+    vec2 u=rot(.33)*p;
+    vec3 stream=vec3(u*.138,1.54);
+    float plate=fbm(stream,5,.592);
+    float front=ss(-.17,1.28,plate);
+    vec3 q=vec3(u*vec2(.44,1.44),3.23);
+    vec3 curl=vn(q*.22).yzw-.5;
+    q.y+=.55*plate;
+    q+=curl*vec3(.45,.82,.66)+.3*(vn(q*.84).zyx-.5);
+    float streak=fbm(q,6,.593);
+    float wisp=fbm(q*vec3(.81,1.77,1.61)+vec3(0.,.4,1.9),6,.56);
+    float mottle=fbm(q*3.84,4,.56);
+    return (.048+.243*front)*ss(-.52,1.27,.45*plate+.58*streak+.23*wisp+.29*mottle);
+}
+// 低雲底與風剪，長度以公里表示
+float cloudBase(vec3 p){
+    vec2 a=rot(.23)*p.xz;
+    vec2 q=a*vec2(.276,.453)+vec2(78.23,13.73);
+    vec2 v=vn(q*.65).gb;
+    float b=fbm(q+.32*v,4,.5);
+    return -.215+b*.54+.242*n2(a*vec2(.89,1.56)+v);
+}
+float shape(vec3 p,float b,bool detail){
+    float z=(p.y-3.28)/.61;
+    float slab=1.-abs(z);
+    vec3 t=vec3(rot(.23)*p.xz*vec2(.95,1.28),p.y*1.86);
+    t.xy-=z*vec2(.236,-.15);
+    vec4 v=vn(t*1.82);
+    float profile=.57*min(0.,slab-.64)-.29*z*z;
+    float wedge=b+profile+.37*(v.x-.5)+.16*(vn(t*3.82).y-.5);
+    if(wedge<-.39)return 0.;
+    vec3 q=t+v.gba*.14+.049*(vn(t*8.29).gbr-.5);
+    vec4 rolls=textureLod(vaporTex,q*.307,0.)-.474;
+    float density=wedge+dot(rolls,vec4(.24,.214,.157,.104));
+    if(detail&&density>-.19){
+        vec4 w=textureLod(vaporTex,q*1.89+.09*rolls.zxy,0.)-.487;
+        density+=dot(w,vec4(.179,.12,.079,.039));
+        vec4 wisp=textureLod(vaporTex,q*5.81+w.rgb*.22,0.)-.47;
+        density+=dot(wisp,vec4(.085,.063,.046,.02));
+    }
+    return sat(density*3.87)*sat(slab*5.);
+}
+float cloudShadow(vec3 p,vec3 d){
+    float od=0.,t=.011;
+    for(int j=0;j<9;j++){
+        float t2=t*1.82+.023;
+        vec3 v=p+d*mix(t,t2,.46);
+        if(v.y>3.89)break;
+        od+=shape(v,cloudBase(v),false)*(t2-t);
+        t=t2;
+    }
+    return od;
+}
+vec3 clouds(vec3 sky,vec3 d,ivec2 ip){
+    if(d.y<.027)return sky;
+    float m=sat(dot(d,sunDir)),theta=length(sunDir-d);
+    float thin=cirrus(d.xz*8.4/d.y);
+    vec3 haze=vec3(1.94,.687,.347)*(.67+1.01*pow(m,6.));
+    sky=mix(sky,haze+sky*.28,thin*ss(.045,.21,d.y)*ss(.11,.29,theta));
+    float t0=2.67/d.y,t1=3.89/d.y;
+    float dt=(t1-t0)/96.;
+    float t=t0+hashf(h2(ip))*dt;
+    vec3 L=vec3(0);float T=1.;
+    float phase=hg(m,.622)*.7+hg(m,.879)*.182+.063;
+    float opening=ss(.086,.266,theta);
+    float light=ss(.04,.19,d.y);
+    for(int j=0;j<96;j++,t+=dt){
+        vec3 p=d*t;
+        float b=cloudBase(p)-.37*(1.-opening);
+        if(b<-.522)continue;
+        float rho=shape(p,b,true)*opening;
+        if(rho<=0.)continue;
+        float depthSun=cloudShadow(p,sunDir)*7.81;
+        float a=1.-exp(-rho*dt*8.81);
+        float height=ss(2.68,3.89,p.y);
+        float r=ss(.03,.99,rho);
+        float edge=exp(-depthSun*.92)*(.941+.31*r);
+        vec3 direct=vec3(9.61,3.03,.856)*phase*edge;
+        vec3 scatter=vec3(.947,.245,.134)*(.284+.843*phase)*exp(-depthSun*.16);
+        vec3 shade=mix(vec3(.107,.095,.136),vec3(.422,.55,.82),height)*(.71+.38*r);
+        vec3 col=direct+scatter+shade;
+        L+=T*a*col;T*=1.-a;
+        if(T<.005)break;
+    }
+    vec3 color=sky*T+L;
+    return mix(sky,color,(.19+.81*light)*ss(.087,.155,d.y));
+}
+void main(){
+    START_PIXEL;
+    vec3 d=skyDir((vec2(pix)+.5)/vec2(pc.size));
+    vec3 c=atmosphere(d);
+    float mu=sat(dot(sunDir,d));
+    float low=ss(.454,.061,d.y);
+    c*=mix(vec3(.257,.464,.698),vec3(.981,.407,.118),sat(low*.765+pow(mu,11.)*.29));
+    c+=vec3(.621,.164,.031)*exp(-length(d-sunDir)*4.9);
+    c=clouds(c,d,pix);
+    c=mix(vec3(.215,.245,.292),c,ss(-.055,.01,d.y));
+    imageStore(skyImg,pix,vec4(c,1));
+}

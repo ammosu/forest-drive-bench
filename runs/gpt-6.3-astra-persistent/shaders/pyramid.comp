@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "optics.glsl"
+const float weights[6]={.03125,.15625,.3125,.3125,.15625,.03125};
+vec3 glare(vec3 rgb){
+    float y=lum(rgb);
+    // 日輪最亮的部分另以實際通光量積分窄光帶，保留車漆、湖面與濕路面的寬暈。
+    float shoulder=1./(1.+max(y-29.,0.)*.0097);
+    return rgb*ss(.74,4.1,y)*max(0.,1.-.95/max(y,.001))*shoulder;
+}
+void main(){
+    START_PIXEL;
+    int k=pc.pass;
+    ivec2 target=levelSize(k);
+    vec4 a=vec4(0.),b=vec4(0.);
+    if(k==1){
+        for(int j=0;j<6;j++)for(int i=0;i<6;i++){
+            float wt=weights[i]*weights[j];
+            vec3 c=filmAt(pix*2+ivec2(i-2,j-2)).rgb;
+            a+=vec4(c,1)*wt;
+            b+=vec4(glare(c),1)*wt;
+        }
+    }else{
+        for(int i=0;i<6;i++){
+            b+=linearAt(ivec2(pix.x*2+i-2,pix.y),k-1)*weights[i];
+            if(pix.y<target.y)for(int j=0;j<6;j++)
+                a+=radialAt(pix*2+ivec2(i-2,j-2),k-1)*(weights[i]*weights[j]);
+        }
+    }
+    if(pix.y<target.y)bloom[levelStart(k)+id]=a;
+    aux[anamStart(k)+id]=b;
+}

@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "common.glsl"
+#include "query.glsl"
+#include "air.glsl"
+layout(binding=27,rgba16f)uniform writeonly image2D illumination;
+// 和 cabin.cpp 中的玻璃曲面共用參數化。每格積分日輪與快門，存下前擋各處的直射照度。
+vec3 pane(vec2 uv){
+    float x=uv.x*2.-1.,t=uv.y;
+    return vec3(x*(.873-.122*t),.865+.636*t+.019*(1.-x*x)+.011*sin(PI*t),
+        1.091-.548*t-x*x*(.286-.055*t)+.021*sin(PI*t));
+}
+void main(){
+    START_PIXEL;
+    vec2 cp=vec2(pix)+.5;
+    uint key=h2(pix);
+    vec3 shift=hash3(key);
+    int n=quality>1?128:40;
+    float sum=0.;
+    for(int i=0;i<n;i++){
+        float x=float(i);
+        vec3 point=fract(shift+vec3(.754877666,.569840291,.3819660)*x);
+        Camera cam=cameraAt((x+shift.z)/n);
+        vec3 d=sunSample(disk(point.xy));
+        vec2 p=(cp+.64*(fract(point.yz*vec2(13.,7.))-.5))/vec2(pc.size);
+        sum+=sunlight(cam.p+cam.car*pane(p),d,2000.);
+    }
+    imageStore(illumination,pix,vec4(sum/float(n),0,0,1));
+}

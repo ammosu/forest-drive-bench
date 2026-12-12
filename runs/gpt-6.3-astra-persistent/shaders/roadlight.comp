@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#include "common.glsl"
+#include "query.glsl"
+#include "air.glsl"
+// 積分固定日輪在路面每一點可見的面積和一階矩，避免掠射角強光在陰影邊緣變成孤立亮點。
+// 16 個區段各 48 公尺，邊界各重疊一列以便線性內插。
+layout(std430,binding=18)readonly buffer Axes{vec4 row[];};
+layout(binding=23,rgba16f)uniform writeonly image3D lightImage;
+void main(){
+    START_PIXEL;
+    sceneMask=STATIC_WORLD;
+    int k=int(gl_GlobalInvocationID.z);
+    float u=((float(pix.x)+.5)/float(pc.size.x)-.5)*8.;
+    vec4 profile=row[k*pc.size.y+pix.y];
+    vec3 start=vec3(profile.x+u*profile.w,profile.y+1.,profile.z);
+    Hit hit;
+    if(!intersect(outside,ROAD_MASK,start,-UP,.001,1.98,hit)){
+        imageStore(lightImage,ivec3(pix,k),vec4(1.,0.,0.,0.));return;
+    }
+    int n=quality>1?128:32;
+    vec3 value=vec3(0.);
+    vec2 axis=unit(TAU*hashf(h2(pix)));
+    vec3 p=hit.p+hit.ng*.0025;
+    const vec2 stepv=vec2(-.737368878,-.675490294);
+    for(int i=0;i<n;i++){
+        vec2 q=axis*sqrt((float(i)+.5)/n);
+        vec3 l=sunSample(q);
+        float vis=sunlight(p,l,13800.);
+        value+=vec3(1.,q)*vis;
+        axis=mat2(stepv,vec2(-stepv.y,stepv.x))*axis;
+    }
+    imageStore(lightImage,ivec3(pix,k),vec4(value/n,1.));
+}

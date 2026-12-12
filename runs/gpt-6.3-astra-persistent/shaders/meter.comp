@@ -1,0 +1,77 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+shared vec4 diskData[64];
+// 計算快門開啟期間，實際穿過樹葉、車柱及玻璃的太陽盤能量與重心
+void main(){
+    Camera cam=currentCamera();
+    vec3 star=transpose(cam.car*cam.lens)*sunDir;
+    vec2 center=project(star);
+    float r=tan(sunRadius)*dims.x/(2.*focal);
+    int reach=int(ceil(2.32*r/(star.z*star.z)))+2;
+    int k=int(gl_LocalInvocationIndex);
+    vec4 accum=vec4(0);
+    ivec2 extent=ivec2(dims);
+    for(int y=int(gl_LocalInvocationID.y)-reach;y<=reach;y+=8)for(int x=int(gl_LocalInvocationID.x)-reach;x<=reach;x+=8){
+        ivec2 coord=ivec2(center)+ivec2(x,y);
+        if(any(lessThan(coord,ivec2(0)))||any(greaterThanEqual(coord,extent)))continue;
+        vec4 v=film[coord.y*extent.x+coord.x]/float(spp);
+        vec2 delta=vec2(coord)+.5-center;
+        float w=max(0.,v.r-9.)*ss(2.12,1.47,length(delta)*star.z*star.z/r);
+        accum+=vec4(w*delta,w,v.r);
+    }
+    diskData[k]=accum;barrier();
+    for(int stride=32;stride>0;stride>>=1){
+        if(k<stride)diskData[k]+=diskData[k+stride];
+        barrier();
+    }
+    if(k==0){
+        float expected=PI*r*r/(star.z*star.z*star.z)*(.887*1110.*.898-9.);
+        opt[0]=vec4(center+diskData[0].xy/max(1.,diskData[0].z),sat(diskData[0].z/expected),r);
+        opt[1]=vec4(center,diskData[0].zw);
+    }
+    // 曝光參考只統計車窗外的影像，以免車柱、後照鏡和儀表拉低測光值。
+    // 在固定網格上量測中間調，並保留極亮及暗部的面積比例。
+    barrier();
+    vec4 data=vec4(0.);
+    for(int j=int(gl_LocalInvocationID.y);j<64;j+=8)
+    for(int i=int(gl_LocalInvocationID.x);i<128;i+=8){
+        vec2 uv=(vec2(i,j)+.5)/vec2(128.,64.);
+        ivec2 q=ivec2(uv*dims);
+        vec4 val=film[q.y*extent.x+q.x]/float(spp);
+        float y=lum(val.rgb);
+        float w=ss(.78,2.,val.a)*(.32+.68*exp(-sq(length((uv-vec2(.5,.51))*vec2(3.73,2.66)))));
+        float ev=log2(clamp(y,.009,1.14));
+        data+=vec4(ev*w,w,w*step(1.8,y),w*step(y,.028));
+    }
+    diskData[k]=data;
+    barrier();
+    for(int stride=32;stride>0;stride>>=1){
+        if(k<stride)diskData[k]+=diskData[k+stride];
+        barrier();
+    }
+    if(k==0){
+        vec4 total=diskData[0];
+        opt[2]=vec4(total.x/total.y,total.y,total.zw/total.y);
+    }
+    if(noiseTarget>0.){
+        barrier();
+        int blocks=((extent.x+7)/8)*((extent.y+7)/8);
+        vec4 counts=vec4(0.);
+        for(int j=k;j<blocks;j+=64){
+            vec4 item=bloom[j];
+            item.x=min(item.x,float(pc.samp));
+            counts+=vec4(item.x*item.w,item.w,item.x>=spp?item.w:0.,item.z*item.w);
+        }
+        diskData[k]=counts;
+        barrier();
+        for(int stride=32;stride>0;stride>>=1){
+            if(k<stride)diskData[k]+=diskData[k+stride];
+            barrier();
+        }
+        if(k==0){
+            vec4 total=diskData[0];
+            opt[3]=total/total.y;
+        }
+    }else if(k==0)opt[3]=vec4(float(spp),1,1,0);
+}
