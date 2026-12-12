@@ -18,7 +18,7 @@
 
 | 執行 | 代理 | 時間 | 渲染器 | 成片 | 觀察 |
 |---|---|---|---|---|---|
-| [gpt-6.3-astra-persistent](runs/gpt-6.3-astra-persistent/) | Codex CLI 0.177.3 | 6 h 00 m | C++20 + Vulkan compute＋硬體光線查詢，約 8,000 行 | 4096×1716、24 fps、960 格，附合成音效；[2K 預覽](https://github.com/ammosu/forest-drive-bench/releases/download/gpt-6.3-astra-persistent/forest-drive-gpt-6.3-astra-2k.mp4)（90 MB）／[4K](https://github.com/ammosu/forest-drive-bench/releases/download/gpt-6.3-astra-persistent/forest-drive-gpt-6.3-astra-4k.mp4)（745 MB） | 畫面乾淨、細節多，變形鏡頭光帶與湖面反射完整；近景動態模糊偏重，車內與右側樹林偏暗 |
+| [gpt-6.3-astra-persistent](runs/gpt-6.3-astra-persistent/) | Codex CLI 0.177.3 | 6 h 00 m | C++20 + Vulkan compute＋硬體光線查詢，約 8,000 行 | 4096×1716、24 fps、960 格，附合成音效；[2K 預覽](https://github.com/ammosu/forest-drive-bench/releases/download/gpt-6.3-astra-persistent/forest-drive-gpt-6.3-astra-2k.mp4)（90 MB）／[4K](https://github.com/ammosu/forest-drive-bench/releases/download/gpt-6.3-astra-persistent/forest-drive-gpt-6.3-astra-4k.mp4)（745 MB） | 畫面乾淨、細節多，變形鏡頭光帶與湖面反射完整 |
 
 每個執行的資料夾都有原始碼、`NOTES.md`（製作紀錄與重建方式）、`cover.jpg`，以及 `frames.jpg`（每 5 秒抽一格）。
 
