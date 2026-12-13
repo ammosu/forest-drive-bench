@@ -1,0 +1,510 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlasW;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT tlasC;
+layout(set = 0, binding = 2, rgba32f) uniform image2D accum;
+struct Vert { vec4 pu; vec4 nv; };
+layout(set = 0, binding = 3, std430) readonly buffer VB { Vert verts[]; };
+layout(set = 0, binding = 4, std430) readonly buffer IB { uint indices[]; };
+struct GeoInfo { uint idxOff, vertOff, mat, pad; };
+layout(set = 0, binding = 5, std430) readonly buffer GB { GeoInfo geos[]; };
+layout(set = 0, binding = 6) uniform sampler2D env;
+layout(set = 0, binding = 7, std140) uniform Params {
+    vec4 carPos0, carX0, carY0, carZ0;
+    vec4 carPos1, carX1, carY1, carZ1;
+    vec4 camPos;            // car space, w = focus distance
+    vec4 camX, camY, camZ;  // car space basis; camX.w = tan(half hfov), camY.w = aperture radius, camZ.w = distortion
+    vec4 sunDir;            // w = cos(sun radius)
+    vec4 sunE;              // w = sun disk radiance multiplier
+    vec4 skyAmb;            // w = time
+    vec4 fogP;              // haze density, haze scale height, mist density, mist scale height
+    ivec4 frame;            // frame, sampleBase, spp, flags
+    ivec4 res;              // w, h, debug, maxBounce
+    vec4 misc;              // x = free camera flag
+} U;
+
+const float PI = 3.14159265;
+const int M_GROUND = 0, M_ROAD = 1, M_PINEBARK = 2, M_PINENEEDLE = 3, M_SPRUCEBARK = 4, M_SPRUCENEEDLE = 5, M_GRASS = 6, M_ROCK = 7, M_FAR = 8, M_WATER = 9,
+          M_ASPENBARK = 10, M_ASPENLEAF = 11, M_BUSHLEAF = 12, M_DEADWOOD = 13, M_FLOWER = 14, M_STEEL = 15, M_POST = 16, M_SIGN = 17, M_MOTE = 18, M_BIRD = 19,
+          M_DASH = 20, M_LEATHER = 21, M_WINDSHIELD = 22, M_PAINT = 23, M_MIRROR = 24, M_TRIM = 25, M_CHROME = 26, M_SCREEN = 27, M_HEADLINER = 28, M_SIDEGLASS = 29, M_SEAT = 30, M_GAUGE = 31;
+
+// ---------------------------------------------------------------- rng / noise
+uint rngState;
+uint pcg() { rngState = rngState * 747796405u + 2891336453u; uint w = ((rngState >> ((rngState >> 28u) + 4u)) ^ rngState) * 277803737u; return (w >> 22u) ^ w; }
+float rnd() { return float(pcg() >> 8) * (1.0 / 16777216.0); }
+uint hashu(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+float hash1(uint x) { return float(hashu(x) >> 8) * (1.0 / 16777216.0); }
+float lat3(ivec3 i) { uint h = uint(i.x) * 0x8da6b343u ^ uint(i.y) * 0xd8163841u ^ uint(i.z) * 0xcb1ab31fu; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; h *= 0x27d4eb2du; h ^= h >> 15; return float(h >> 8) * (1.0 / 16777216.0); }
+float vnoise(vec3 p) {
+    vec3 f = floor(p); ivec3 i = ivec3(f); vec3 t = p - f; t = t * t * (3.0 - 2.0 * t);
+    return mix(mix(mix(lat3(i), lat3(i + ivec3(1, 0, 0)), t.x), mix(lat3(i + ivec3(0, 1, 0)), lat3(i + ivec3(1, 1, 0)), t.x), t.y),
+               mix(mix(lat3(i + ivec3(0, 0, 1)), lat3(i + ivec3(1, 0, 1)), t.x), mix(lat3(i + ivec3(0, 1, 1)), lat3(i + ivec3(1, 1, 1)), t.x), t.y), t.z);
+}
+float vnoise2(vec2 p) {
+    vec2 f = floor(p); ivec3 i = ivec3(ivec2(f), 7); vec2 t = p - f; t = t * t * (3.0 - 2.0 * t);
+    return mix(mix(lat3(i), lat3(i + ivec3(1, 0, 0)), t.x), mix(lat3(i + ivec3(0, 1, 0)), lat3(i + ivec3(1, 1, 0)), t.x), t.y);
+}
+float fbm(vec3 p, int oct) { float s = 0.0, a = 0.5, n = 0.0; for (int i = 0; i < oct; i++) { s += a * vnoise(p); n += a; p = p * 2.03 + vec3(17.3, -9.1, 5.7); a *= 0.5; } return s / n; }
+float fbm2(vec2 p, int oct) { float s = 0.0, a = 0.5, n = 0.0; for (int i = 0; i < oct; i++) { s += a * vnoise2(p); n += a; p = p * 2.03 + vec2(17.3, -9.1); a *= 0.5; } return s / n; }
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// ---------------------------------------------------------------- scene tracing
+struct Hit { float t; int mat; int inst; vec3 pObj; vec3 n; vec3 ng; vec2 uv; bool car; };
+mat3 carB; vec3 carP;   // per-sample car transform
+
+void fetchGeo(int gi, int prim, vec2 bc, mat4x3 o2w, inout Hit h) {
+    GeoInfo g = geos[gi];
+    uint i0 = indices[g.idxOff + 3 * prim] + g.vertOff, i1 = indices[g.idxOff + 3 * prim + 1] + g.vertOff, i2 = indices[g.idxOff + 3 * prim + 2] + g.vertOff;
+    Vert a = verts[i0], b = verts[i1], c = verts[i2];
+    float w0 = 1.0 - bc.x - bc.y;
+    h.pObj = a.pu.xyz * w0 + b.pu.xyz * bc.x + c.pu.xyz * bc.y;
+    h.uv = vec2(a.pu.w, a.nv.w) * w0 + vec2(b.pu.w, b.nv.w) * bc.x + vec2(c.pu.w, c.nv.w) * bc.y;
+    mat3 m = mat3(o2w);
+    h.n = normalize(m * (a.nv.xyz * w0 + b.nv.xyz * bc.x + c.nv.xyz * bc.y));
+    h.ng = normalize(m * cross(b.pu.xyz - a.pu.xyz, c.pu.xyz - a.pu.xyz));
+    h.mat = int(g.mat);
+}
+#define FETCH_HIT(rq, h) { h.t = rayQueryGetIntersectionTEXT(rq, true); \
+    int gi = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true) + rayQueryGetIntersectionGeometryIndexEXT(rq, true); \
+    h.inst = rayQueryGetIntersectionInstanceIdEXT(rq, true); \
+    fetchGeo(gi, rayQueryGetIntersectionPrimitiveIndexEXT(rq, true), rayQueryGetIntersectionBarycentricsEXT(rq, true), rayQueryGetIntersectionObjectToWorldEXT(rq, true), h); }
+
+bool nearCar(vec3 ro, vec3 rd, float tmax) {
+    vec3 c = carP + carB * vec3(0.0, 0.8, 0.6); vec3 oc = ro - c; float b = dot(oc, rd); float cc = dot(oc, oc) - 12.0; if (cc < 0.0) return true; if (b > 0.0) return false; float d = b * b - cc; return d > 0.0 && (-b - sqrt(d)) < tmax;
+}
+bool traceScene(vec3 ro, vec3 rd, float tmax, uint mask, out Hit h) {
+    h.t = tmax; h.car = false; bool hit = false;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlasW, gl_RayFlagsOpaqueEXT, 0xFFu, ro, 0.0, rd, tmax);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) { FETCH_HIT(rq, h); hit = true; }
+    if (nearCar(ro, rd, h.t)) {
+        vec3 lo = (ro - carP) * carB, ld = rd * carB;
+        rayQueryEXT rq2;
+        rayQueryInitializeEXT(rq2, tlasC, gl_RayFlagsOpaqueEXT, mask, lo, 0.0, ld, h.t);
+        while (rayQueryProceedEXT(rq2)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq2, true) != gl_RayQueryCommittedIntersectionNoneEXT) { FETCH_HIT(rq2, h); h.n = carB * h.n; h.ng = carB * h.ng; h.car = true; h.inst += 1000000; hit = true; }
+    }
+    return hit;
+}
+bool occluded(vec3 ro, vec3 rd, float tmax) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlasW, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFFu, ro, 0.0, rd, tmax);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) return true;
+    if (nearCar(ro, rd, tmax)) {
+        vec3 lo = (ro - carP) * carB, ld = rd * carB;
+        rayQueryEXT rq2;
+        rayQueryInitializeEXT(rq2, tlasC, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 1u, lo, 0.0, ld, tmax);
+        while (rayQueryProceedEXT(rq2)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq2, true) != gl_RayQueryCommittedIntersectionNoneEXT) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- sky
+const float EL_MIN = -0.14;
+vec3 skyEnv(vec3 d) {
+    float el = asin(clamp(d.y, -1.0, 1.0)); float az = atan(d.x, d.z);
+    float v = sqrt(clamp((el - EL_MIN) / (PI * 0.5 - EL_MIN), 0.0, 1.0));
+    return textureLod(env, vec2(az / (2.0 * PI), v), 0.0).rgb;
+}
+vec3 sunDisk(vec3 d) {
+    float mu = dot(d, U.sunDir.xyz); float cr = U.sunDir.w;
+    if (mu < cr) return vec3(0.0);
+    float r = sqrt(max(1.0 - mu * mu, 0.0)) / sqrt(1.0 - cr * cr); float limb = 0.4 + 0.6 * sqrt(max(1.0 - r * r, 0.0));
+    return U.sunE.rgb * U.sunE.w * limb;
+}
+vec3 sampleSun() {   // direction within the sun disk
+    float cr = U.sunDir.w; float z = mix(cr, 1.0, rnd()); float ph = 2.0 * PI * rnd(); float s = sqrt(max(1.0 - z * z, 0.0));
+    vec3 w = U.sunDir.xyz; vec3 a = normalize(cross(w, vec3(0, 1, 0))); vec3 b = cross(w, a);
+    return normalize(w * z + (a * cos(ph) + b * sin(ph)) * s);
+}
+
+// ---------------------------------------------------------------- fog
+float hg(float mu, float g) { return (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5)); }
+// two media: x = high blue-ish haze (Rayleigh-like), y = low warm mist (Mie-like)
+vec2 fogDensity(vec3 p, bool detail) {
+    float d = U.fogP.x * exp(-max(p.y + 20.0, 0.0) / U.fogP.y);
+    float m = U.fogP.z * exp(-max(p.y - 4.0, 0.0) / U.fogP.w) * exp(min(p.y + 12.0, 0.0) / 14.0);
+    if (detail && m > 1e-6) { float n = vnoise(p * vec3(0.022, 0.06, 0.022) + vec3(U.skyAmb.w * 0.02, 0.0, 0.0)); m *= 0.25 + 1.5 * n * n; }
+    return vec2(d, m);
+}
+const vec3 HAZE_EXT = vec3(0.62, 0.95, 1.65);    // blue is scattered out more: distant sunlit things go warm
+const vec3 HAZE_SCAT = vec3(0.55, 0.85, 1.55);
+const vec3 MIST_EXT = vec3(0.95, 1.0, 1.05);
+vec3 mistPhase(float mu) { return U.sunE.rgb * (0.38 * hg(mu, 0.72) + 0.62 * hg(mu, 0.10)); }
+vec3 hazePhase(float mu) { return U.sunE.rgb * (3.0 / (16.0 * PI)) * (1.0 + mu * mu); }
+// full march along camera ray with stochastic sun shadowing. returns inscatter, sets transmittance
+vec3 fogMarch(vec3 ro, vec3 rd, float tEnd, out vec3 Tout) {
+    const int N = 14;
+    float tmax = min(tEnd, 60000.0);
+    if (rd.y > 1e-4) tmax = min(tmax, (2600.0 - ro.y) / rd.y);
+    float w[N]; float ts[N]; float wsum = 0.0; vec3 tau = vec3(0.0); float prev = 0.0; float xi = rnd();
+    float mu = dot(rd, U.sunDir.xyz); vec3 pM = mistPhase(mu), pH = hazePhase(mu) * HAZE_SCAT;
+    vec3 aM = U.skyAmb.rgb * 0.9, aH = U.skyAmb.rgb * HAZE_SCAT * 1.2;
+    vec3 sunS = vec3(0.0), ambS = vec3(0.0); vec3 cs[N];
+    for (int i = 0; i < N; i++) {
+        float u1 = float(i + 1) / float(N); float tn = tmax * u1 * u1 * u1; float dt = tn - prev; float t = prev + dt * xi; prev = tn;
+        vec3 p = ro + rd * t; vec2 sg = fogDensity(p, t < 1500.0);
+        vec3 ext = sg.x * HAZE_EXT + sg.y * MIST_EXT;
+        vec3 T = exp(-tau - ext * dt * 0.5);
+        vec3 c = T * dt * (sg.x * pH + sg.y * pM);
+        cs[i] = c; w[i] = lum(c); ts[i] = t; wsum += w[i];
+        ambS += T * dt * (sg.x * aH + sg.y * aM);
+        tau += ext * dt;
+    }
+    Tout = exp(-tau);
+    if (wsum < 1e-7) return ambS;
+    vec3 sun = vec3(0.0); const int K = 2;
+    for (int k = 0; k < K; k++) {
+        float r = (float(k) + rnd()) / float(K) * wsum; int sel = N - 1; float acc = 0.0;
+        for (int i = 0; i < N; i++) { acc += w[i]; if (r <= acc) { sel = i; break; } }
+        vec3 p = ro + rd * ts[sel];
+        if (!occluded(p, sampleSun(), 1.0e5)) sun += cs[sel] * (wsum / max(w[sel], 1e-9));
+    }
+    return sun / float(K) + ambS;
+}
+
+// ---------------------------------------------------------------- materials
+struct Mtl { vec3 albedo; float rough; float f0; float metal; vec3 trans; vec3 emis; float coat; float coatRough; int type; vec3 n; };
+const int T_STD = 0, T_GLASS = 1, T_MIRROR = 2;
+
+vec3 bump(vec3 n, vec3 p, vec3 freq, int oct, float strength) {
+    vec3 t = normalize(abs(n.y) < 0.95 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0))); vec3 b = cross(n, t);
+    float e = 0.35 / max(freq.x, max(freq.y, freq.z));
+    float h0 = fbm(p * freq, oct), h1 = fbm((p + t * e) * freq, oct), h2 = fbm((p + b * e) * freq, oct);
+    return normalize(n - strength * ((h1 - h0) * t + (h2 - h0) * b) / e);
+}
+
+void getMaterial(in Hit h, vec3 P, vec3 rd, float dist, out Mtl m) {
+    m.albedo = vec3(0.5); m.rough = 0.8; m.f0 = 0.04; m.metal = 0.0; m.trans = vec3(0.0); m.emis = vec3(0.0); m.coat = 0.0; m.coatRough = 0.0; m.type = T_STD; m.n = h.n;
+    float ih = hash1(uint(h.inst) * 7919u + 13u), ih2 = hash1(uint(h.inst) * 104729u + 71u);
+    int oct = dist < 30.0 ? 5 : (dist < 120.0 ? 4 : 3);
+    switch (h.mat) {
+    case M_GROUND: {
+        float d = h.uv.x; float ad = abs(d);
+        float n1 = fbm2(P.xz * 0.35, 4), n2 = fbm2(P.xz * 2.3 + 40.0, 4), n3 = fbm2(P.xz * 0.06 + 9.0, 3);
+        float sp = vnoise2(P.xz * 38.0);
+        vec3 litter = mix(vec3(0.115, 0.07, 0.04), vec3(0.26, 0.165, 0.085), n2);
+        vec3 dirt = vec3(0.20, 0.155, 0.11) * (0.7 + 0.6 * n1);
+        vec3 duff = mix(vec3(0.30, 0.24, 0.11), vec3(0.42, 0.35, 0.16), n2);
+        vec3 moss = vec3(0.07, 0.12, 0.035);
+        vec3 c = mix(litter, duff, smoothstep(0.42, 0.62, n1));
+        c = mix(c, dirt, smoothstep(0.55, 0.7, n3) * 0.7);
+        c = mix(c, moss, smoothstep(0.62, 0.75, fbm2(P.xz * 0.21 + 77.0, 3)) * 0.6);
+        c *= 0.75 + 0.5 * sp;
+        float gr = 1.0 - smoothstep(4.4, 5.6 + 1.2 * n2, ad);
+        vec3 gravel = mix(vec3(0.20, 0.19, 0.175), vec3(0.42, 0.40, 0.37), vnoise2(P.xz * 55.0)) * (0.8 + 0.4 * n2);
+        c = mix(c, gravel, gr);
+        if (dist > 300.0) c = mix(c, vec3(0.16, 0.13, 0.07), smoothstep(300.0, 900.0, dist));
+        m.albedo = c; m.rough = 0.9;
+        if (dist < 150.0) m.n = bump(h.n, P, vec3(mix(3.0, 14.0, gr)), dist < 40.0 ? 4 : 2, mix(0.10, 0.05, gr) * (1.0 - smoothstep(60.0, 150.0, dist)));
+    } break;
+    case M_ROAD: {
+        float d = h.uv.x, s = h.uv.y; float ad = abs(d);
+        vec2 q = vec2(d, s);
+        float agg = vnoise2(q * 160.0); float agg2 = vnoise2(q * 61.0 + 9.0);
+        float blot = fbm2(q * vec2(0.9, 0.25), 4); float big = fbm2(q * vec2(0.15, 0.05) + 31.0, 3);
+        vec3 c = vec3(0.058, 0.057, 0.058) * (0.65 + 0.5 * agg + 0.3 * agg2) * (0.75 + 0.5 * blot) * (0.8 + 0.4 * big);
+        // wheel tracks: slightly polished and darker
+        float trk = exp(-pow((abs(ad - 1.75) - 0.8) / 0.28, 2.0));
+        c *= 1.0 - 0.18 * trk; m.rough = mix(0.62, 0.42, trk) + 0.12 * (agg - 0.5);
+        // sealed cracks
+        float cr = abs(fbm2(q * vec2(0.35, 0.12) + 5.0, 4) - 0.5); float crack = 1.0 - smoothstep(0.0035, 0.007, cr);
+        crack *= smoothstep(0.45, 0.6, fbm2(q * 0.03 + 3.0, 2));
+        c = mix(c, vec3(0.018), crack * 0.85); m.rough = mix(m.rough, 0.3, crack);
+        // paint
+        float wear = smoothstep(0.25, 0.7, fbm2(q * vec2(7.0, 1.6), 4) * 0.7 + agg * 0.3);
+        float yl = (1.0 - smoothstep(0.05, 0.062, abs(ad - 0.13)));
+        float wl = (1.0 - smoothstep(0.065, 0.08, abs(ad - 3.22)));
+        c = mix(c, vec3(0.62, 0.42, 0.045) * (0.8 + 0.3 * agg2), yl * mix(0.35, 0.95, wear));
+        c = mix(c, vec3(0.62, 0.61, 0.57) * (0.8 + 0.3 * agg2), wl * mix(0.3, 0.9, wear));
+        // needles and dust at the edges
+        float edge = smoothstep(2.9, 3.6, ad + 0.5 * (blot - 0.5));
+        c = mix(c, vec3(0.19, 0.125, 0.07) * (0.6 + 0.8 * agg2), edge * 0.75 * smoothstep(0.3, 0.6, vnoise2(q * 9.0) + edge * 0.4));
+        float cl = smoothstep(0.62, 0.8, vnoise2(q * vec2(14.0, 9.0) + 3.0)) * smoothstep(0.5, 0.65, fbm2(q * 0.4, 2)) * 0.5;
+        c = mix(c, vec3(0.17, 0.10, 0.05), cl);   // scattered needle clumps
+        m.rough = mix(m.rough, 0.9, max(edge * 0.7, cl));
+        m.albedo = c;
+        if (dist < 60.0) m.n = bump(h.n, vec3(d, 0.0, s), vec3(70.0), 2, 0.010 * (1.0 - smoothstep(25.0, 60.0, dist)));
+    } break;
+    case M_PINEBARK: case M_SPRUCEBARK: case M_DEADWOOD: {
+        vec3 p = h.pObj; float thick = smoothstep(0.03, 0.12, h.uv.x);
+        vec3 fq = h.mat == M_PINEBARK ? vec3(7.0, 1.1, 7.0) : vec3(16.0, 5.0, 16.0);
+        float pl = fbm(p * fq + ih * 30.0, 4); float fur = smoothstep(0.38, 0.5, pl) * (1.0 - smoothstep(0.5, 0.62, pl));
+        fur = 1.0 - smoothstep(0.035, 0.11, abs(pl - 0.5));
+        float fine = fbm(p * vec3(40.0, 12.0, 40.0), 3);
+        vec3 c;
+        if (h.mat == M_PINEBARK) { vec3 plate = mix(vec3(0.33, 0.165, 0.085), vec3(0.46, 0.27, 0.15), fine) * (0.75 + 0.5 * ih2); plate = mix(plate, vec3(0.25, 0.2, 0.17), smoothstep(0.55, 0.75, fbm(p * 0.6 + ih * 9.0, 2)) * 0.6); c = mix(plate, vec3(0.045, 0.03, 0.025), fur * thick); c = mix(vec3(0.16, 0.11, 0.08) * (0.6 + 0.8 * fine), c, thick); }
+        else if (h.mat == M_SPRUCEBARK) { c = mix(vec3(0.13, 0.105, 0.085), vec3(0.24, 0.2, 0.17), fine); c = mix(c, vec3(0.05, 0.04, 0.035), fur * 0.8 * thick); c = mix(c, vec3(0.2, 0.24, 0.16), smoothstep(0.6, 0.8, fbm(p * 1.3 + 3.0, 3)) * 0.35); }
+        else { float gr = fbm(p * vec3(30.0, 2.0, 30.0), 3); c = mix(vec3(0.20, 0.175, 0.15), vec3(0.42, 0.39, 0.34), gr); c = mix(c, vec3(0.08, 0.06, 0.05), fur * 0.5); }
+        m.albedo = c; m.rough = 0.85;
+        if (dist < 90.0) m.n = bump(h.n, p + ih * 30.0 / fq, fq, 3, 0.05 * thick * (1.0 - smoothstep(40.0, 90.0, dist)));
+    } break;
+    case M_ASPENBARK: {
+        vec3 p = h.pObj; float thick = smoothstep(0.015, 0.05, h.uv.x);
+        float n = fbm(p * vec3(5.0, 18.0, 5.0) + ih * 20.0, 4); float kn = smoothstep(0.66, 0.74, fbm(p * vec3(9.0, 5.0, 9.0) + 7.0, 3));
+        vec3 c = mix(vec3(0.62, 0.60, 0.50), vec3(0.80, 0.78, 0.70), n); c = mix(c, vec3(0.06, 0.05, 0.045), max(kn, smoothstep(0.60, 0.66, n) * 0.5));
+        c = mix(vec3(0.2, 0.15, 0.1), c, thick);
+        m.albedo = c; m.rough = 0.6;
+    } break;
+    case M_PINENEEDLE: case M_SPRUCENEEDLE: {
+        float tint = h.uv.x, tip = h.uv.y;
+        vec3 c = h.mat == M_PINENEEDLE ? mix(vec3(0.045, 0.085, 0.022), vec3(0.10, 0.155, 0.035), tint) : mix(vec3(0.022, 0.055, 0.028), vec3(0.05, 0.10, 0.045), tint);
+        c *= 0.7 + 0.6 * ih; c = mix(c, c * vec3(1.25, 1.1, 0.7), ih2 * 0.5);
+        c *= 0.55 + 0.6 * tip;
+        m.albedo = c; m.rough = 0.6; m.trans = c * 0.55; m.f0 = 0.04;
+    } break;
+    case M_GRASS: {
+        float tint = h.uv.x, hh = h.uv.y;
+        float zone = fbm2(P.xz * 0.05 + 13.0, 3);
+        float dry = clamp(smoothstep(0.35, 0.6, zone) * 0.8 + 0.5 * ih - 0.1 + 0.3 * tint, 0.0, 1.0);
+        vec3 green = mix(vec3(0.075, 0.13, 0.03), vec3(0.17, 0.24, 0.06), tint);
+        vec3 gold = mix(vec3(0.36, 0.27, 0.10), vec3(0.58, 0.47, 0.22), tint);
+        vec3 c = mix(green, gold, dry);
+        c *= mix(0.45, 1.1, clamp(hh, 0.0, 1.0));
+        if (hh > 1.2) c = mix(vec3(0.50, 0.40, 0.20), vec3(0.66, 0.56, 0.33), tint);
+        m.albedo = c; m.rough = 0.5; m.trans = c * 0.6; m.f0 = 0.04;
+    } break;
+    case M_ASPENLEAF: {
+        float tint = h.uv.x;
+        vec3 c = mix(vec3(0.78, 0.50, 0.05), vec3(0.88, 0.70, 0.10), tint);
+        c = mix(c, vec3(0.80, 0.30, 0.04), smoothstep(0.6, 1.0, ih) * 0.7);
+        c = mix(c, vec3(0.35, 0.42, 0.08), smoothstep(0.75, 1.0, ih2) * 0.7);
+        m.albedo = c * 0.8; m.rough = 0.45; m.trans = c * 0.75; m.f0 = 0.04;
+    } break;
+    case M_BUSHLEAF: {
+        float tint = h.uv.x;
+        vec3 c = ih < 0.45 ? mix(vec3(0.08, 0.14, 0.03), vec3(0.16, 0.24, 0.06), tint) : (ih < 0.75 ? mix(vec3(0.20, 0.05, 0.03), vec3(0.34, 0.11, 0.04), tint) : mix(vec3(0.5, 0.36, 0.05), vec3(0.7, 0.5, 0.08), tint));
+        m.albedo = c; m.rough = 0.4; m.trans = c * 0.6;
+    } break;
+    case M_FLOWER: {
+        vec3 c = ih < 0.5 ? vec3(0.30, 0.16, 0.62) : (ih < 0.8 ? vec3(0.8, 0.75, 0.7) : vec3(0.85, 0.6, 0.08));
+        m.albedo = c; m.rough = 0.6; m.trans = c * 0.5;
+    } break;
+    case M_ROCK: {
+        vec3 p = h.pObj * 2.0 + ih * 50.0;
+        float n = fbm(p * 2.0, 5); float sp = vnoise(p * 60.0);
+        vec3 c = mix(vec3(0.20, 0.195, 0.19), vec3(0.42, 0.41, 0.39), n) * (0.8 + 0.4 * sp);
+        c = mix(c, vec3(0.42, 0.33, 0.12), smoothstep(0.66, 0.72, fbm(p * 3.0 + 20.0, 3)) * 0.7);
+        c = mix(c, vec3(0.11, 0.15, 0.06), smoothstep(0.55, 0.7, fbm(p * 1.2 + 50.0, 3)) * smoothstep(0.2, 0.8, h.n.y) * 0.8);
+        m.albedo = c; m.rough = 0.8; m.n = bump(h.n, p, vec3(4.0), 4, 0.12);
+    } break;
+    case M_FAR: {
+        vec3 n = h.n; float y = P.y;
+        float nz = fbm2(P.xz * 0.0011, 5), nz2 = fbm2(P.xz * 0.006 + 20.0, 4);
+        // gullies / strata: ridged detail warps the normal so slopes break up into ribs
+        float r1 = abs(fbm2(P.xz * 0.0035 + 5.0, 5) - 0.5) * 2.0, r1x = abs(fbm2((P.xz + vec2(25.0, 0.0)) * 0.0035 + 5.0, 5) - 0.5) * 2.0, r1z = abs(fbm2((P.xz + vec2(0.0, 25.0)) * 0.0035 + 5.0, 5) - 0.5) * 2.0;
+        float steep = 1.0 - smoothstep(0.55, 0.95, n.y);
+        float r2 = abs(fbm2(P.xz * 0.019 + 11.0, 4) - 0.5) * 2.0, r2x = abs(fbm2((P.xz + vec2(7.0, 0.0)) * 0.019 + 11.0, 4) - 0.5) * 2.0, r2z = abs(fbm2((P.xz + vec2(0.0, 7.0)) * 0.019 + 11.0, 4) - 0.5) * 2.0;
+        vec3 nb = normalize(n + vec3(r1x - r1, 0.0, r1z - r1) * (2.2 + 5.0 * steep) + vec3(r2x - r2, 0.0, r2z - r2) * (0.7 + 2.2 * steep) + vec3(nz2 - 0.5, 0.0, fbm2(P.xz * 0.006 + 70.0, 4) - 0.5) * 0.45);
+        float slope = nb.y;
+        float strata = fbm2(vec2(y * 0.012 + nz * 3.0, nz2 * 2.0), 3);
+        vec3 rock = mix(vec3(0.15, 0.13, 0.125), vec3(0.36, 0.32, 0.29), nz2 * 0.6 + strata * 0.4);
+        rock *= 0.72 + 0.6 * r2;
+        vec3 forest = mix(vec3(0.028, 0.048, 0.024), vec3(0.06, 0.085, 0.035), nz2);
+        vec3 meadow = mix(vec3(0.22, 0.19, 0.09), vec3(0.3, 0.27, 0.12), nz);
+        float tree = (1.0 - smoothstep(650.0, 1050.0, y + 400.0 * (nz - 0.5))) * smoothstep(0.55, 0.75, slope);
+        vec3 c = mix(rock, mix(meadow, forest, smoothstep(0.3, 0.55, nz2 * 0.5 + nz * 0.6)), tree);
+        if (y < 500.0) c = mix(c, forest, 0.7 * smoothstep(0.5, 0.8, slope));
+        float snow = smoothstep(930.0, 1420.0, y + 500.0 * (nz - 0.5) + 250.0 * (r1 - 0.3)) * smoothstep(0.42, 0.66, slope + 0.25 * (nz2 - 0.5) + 0.22 * (r2 - 0.22));
+        c = mix(c, vec3(0.86, 0.88, 0.92), snow);
+        m.albedo = c; m.rough = mix(0.9, 0.6, snow); m.n = nb;
+    } break;
+    case M_WATER: {
+        float t = U.skyAmb.w; vec2 q = P.xz;
+        float e = 0.5;
+        float fade = 1.0 / (1.0 + dist * 0.0006);
+        float h0 = fbm2(q * 0.11 + vec2(t * 0.13, t * 0.05), 4), h1 = fbm2((q + vec2(e, 0)) * 0.11 + vec2(t * 0.13, t * 0.05), 4), h2 = fbm2((q + vec2(0, e)) * 0.11 + vec2(t * 0.13, t * 0.05), 4);
+        m.n = normalize(vec3(-(h1 - h0) / e * 0.9 * fade, 1.0, -(h2 - h0) / e * 0.9 * fade));
+        m.albedo = vec3(0.004, 0.012, 0.016); m.rough = 0.16; m.f0 = 0.02; m.coat = 1.0; m.coatRough = 0.0;
+    } break;
+    case M_MOTE: { m.albedo = vec3(0.9, 0.88, 0.82); m.trans = vec3(0.85, 0.8, 0.7); m.rough = 0.8; } break;
+    case M_BIRD: { m.albedo = vec3(0.07, 0.06, 0.055); m.rough = 0.7; } break;
+    case M_STEEL: { vec3 p = h.pObj; float n = fbm(p * vec3(3.0, 14.0, 3.0), 4); float n2 = fbm(p * 40.0, 3);
+        m.albedo = mix(vec3(0.42, 0.43, 0.44), vec3(0.62, 0.63, 0.63), n2); m.metal = 0.85; m.rough = 0.42 + 0.2 * n;
+        float rust = smoothstep(0.62, 0.75, fbm(p * vec3(1.5, 9.0, 1.5) + 4.0, 4)); m.albedo = mix(m.albedo, vec3(0.20, 0.10, 0.05), rust * 0.6); m.metal = mix(m.metal, 0.1, rust * 0.6); m.rough = mix(m.rough, 0.8, rust * 0.6); } break;
+    case M_POST: { vec3 p = h.pObj; vec3 c = vec3(0.72, 0.72, 0.70) * (0.8 + 0.2 * fbm(p * 30.0, 3));
+        if (p.y > 0.82 && p.y < 1.02) { c = vec3(0.02); if (abs(p.x) < 0.035 && p.y > 0.86 && p.y < 0.98 && h.ng.y < 0.5) { c = vec3(0.75, 0.72, 0.6); m.f0 = 0.3; m.rough = 0.2; } }
+        c = mix(c, vec3(0.2, 0.15, 0.1), smoothstep(0.35, 0.0, p.y) * 0.5); m.albedo = c; m.rough = max(m.rough * 0.6, 0.2); } break;
+    case M_SIGN: { vec2 uv = h.uv * 2.0 - 1.0; float dm = abs(uv.x) + abs(uv.y);   // diamond coordinates
+        vec3 c = vec3(0.82, 0.56, 0.02);
+        if (dm > 0.86 && dm < 0.93) c = vec3(0.02);
+        // left-curve arrow: stem then bend
+        vec2 q = uv; float stem = max(abs(q.x - 0.12 + 0.22 * smoothstep(-0.1, 0.45, q.y)) - 0.065, max(-q.y - 0.55, q.y - 0.42));
+        vec2 hq = q - vec2(-0.16, 0.44); hq = vec2(hq.x * 0.86 + hq.y * 0.5, -hq.x * 0.5 + hq.y * 0.86); float head = max(abs(hq.x) + hq.y * 0.6 - 0.14, -hq.y - 0.12);
+        if (min(stem, head) < 0.0 && dm < 0.8) c = vec3(0.02);
+        if (dot(h.ng, vec3(h.n)) < 0.0) c = c;
+        m.albedo = c * (0.85 + 0.15 * fbm(h.pObj * 20.0, 2)); m.rough = 0.35; m.f0 = 0.06; } break;
+    // ------------------------------ car
+    case M_DASH: { float g = fbm(h.pObj * 260.0, 3); m.albedo = vec3(0.092, 0.088, 0.088) * (0.85 + 0.3 * g); m.rough = 0.56; m.f0 = 0.045; m.n = bump(h.n, h.pObj, vec3(380.0), 2, 0.0005); } break;
+    case M_LEATHER: { float g = fbm(h.pObj * 500.0, 3); m.albedo = vec3(0.070, 0.060, 0.054) * (0.8 + 0.4 * g); m.rough = 0.40; m.f0 = 0.05; m.n = bump(h.n, h.pObj, vec3(700.0), 2, 0.0005); } break;
+    case M_SEAT: { m.albedo = vec3(0.035, 0.03, 0.028); m.rough = 0.55; } break;
+    case M_TRIM: { m.albedo = vec3(0.03); m.rough = 0.40; } break;
+    case M_HEADLINER: { m.albedo = vec3(0.11, 0.105, 0.10); m.rough = 0.9; } break;
+    case M_CHROME: { m.albedo = vec3(0.78, 0.77, 0.75); m.metal = 1.0; m.rough = 0.28; } break;
+    case M_PAINT: { float fl = vnoise(h.pObj * 1500.0); m.albedo = mix(vec3(0.014, 0.034, 0.062), vec3(0.022, 0.05, 0.09), fl); m.metal = 0.7; m.rough = 0.35; m.coat = 1.0; m.coatRough = 0.0; } break;
+    case M_MIRROR: { m.type = T_MIRROR; } break;
+    case M_WINDSHIELD: case M_SIDEGLASS: { m.type = T_GLASS; } break;
+    case M_SCREEN: { vec2 uv = h.uv; float line = step(0.5, fract(uv.y * 9.0)) * step(uv.x, 0.25 + 0.5 * hash1(uint(floor(uv.y * 9.0)) + 5u)) * step(0.06, uv.x);
+        vec3 ui = mix(vec3(0.01, 0.015, 0.03), vec3(0.10, 0.22, 0.38), line * 0.7); ui += vec3(0.5, 0.25, 0.05) * smoothstep(0.035, 0.0, abs(length((uv - vec2(0.72, 0.5)) * vec2(1.6, 1.0)) - 0.3));
+        m.albedo = vec3(0.01); m.rough = 0.12; m.emis = ui * 0.55; m.coat = 1.0; } break;
+    case M_GAUGE: { vec2 uv = h.uv; float r = length(uv); float ang = atan(uv.y, uv.x); float ticks = step(0.86, fract(ang * 12.0 / PI)) * smoothstep(0.72, 0.76, r) * (1.0 - smoothstep(0.9, 0.93, r));
+        m.albedo = vec3(0.01); m.rough = 0.3; m.emis = vec3(0.9, 0.95, 1.0) * ticks * 0.35 + vec3(0.9, 0.2, 0.05) * (1.0 - smoothstep(0.02, 0.03, abs(sin(ang - 2.2)) * r)) * step(r, 0.8) * step(0.0, cos(ang - 2.2)) * 0.3; } break;
+    }
+}
+
+// ---------------------------------------------------------------- BSDF
+float ggxD(float nh, float a) { float a2 = a * a; float d = nh * nh * (a2 - 1.0) + 1.0; return a2 / (PI * d * d); }
+float smithG1(float nv, float a) { float k = a * 0.5; return nv / (nv * (1.0 - k) + k); }
+vec3 fresnel(vec3 f0, float c) { return f0 + (1.0 - f0) * pow(1.0 - c, 5.0); }
+// returns f * |cos|
+vec3 evalBSDF(in Mtl m, vec3 n, vec3 wo, vec3 wi) {
+    float nl = dot(n, wi), nv = max(dot(n, wo), 1e-3);
+    if (nl <= 0.0) return m.trans * (-nl) / PI;
+    vec3 hv = normalize(wo + wi); float nh = max(dot(n, hv), 0.0), vh = max(dot(wo, hv), 0.0);
+    vec3 F0 = mix(vec3(m.f0), m.albedo, m.metal); vec3 F = fresnel(F0, vh);
+    float a = max(m.rough * m.rough, 0.002);
+    vec3 spec = F * ggxD(nh, a) * smithG1(nv, a) * smithG1(nl, a) / (4.0 * nv * nl + 1e-5);
+    vec3 diff = m.albedo * (1.0 - m.metal) * (1.0 - F) / PI;
+    return (diff + spec) * nl;
+}
+vec3 cosHemi(vec3 n) { float r1 = rnd(), r2 = rnd(); float ph = 2.0 * PI * r1; float s = sqrt(r2); vec3 t = normalize(abs(n.y) < 0.95 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0))); vec3 b = cross(n, t); return normalize(t * cos(ph) * s + b * sin(ph) * s + n * sqrt(1.0 - r2)); }
+vec3 sampleGGXh(vec3 n, float a) { float r1 = rnd(), r2 = rnd(); float ph = 2.0 * PI * r1; float ct = sqrt((1.0 - r2) / (1.0 + (a * a - 1.0) * r2)); float st = sqrt(max(1.0 - ct * ct, 0.0)); vec3 t = normalize(abs(n.y) < 0.95 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0))); vec3 b = cross(n, t); return normalize(t * cos(ph) * st + b * sin(ph) * st + n * ct); }
+// sample direction; returns weight (f*cos/pdf)
+vec3 sampleBSDF(in Mtl m, vec3 n, vec3 wo, out vec3 wi) {
+    vec3 F0 = mix(vec3(m.f0), m.albedo, m.metal); float nv = max(dot(n, wo), 1e-3);
+    vec3 Fv = fresnel(F0, nv);
+    float wS = lum(Fv) * (1.0 + 2.0 * (1.0 - m.rough)), wD = lum(m.albedo) * (1.0 - m.metal), wT = lum(m.trans);
+    float tot = wS + wD + wT + 1e-6; float r = rnd() * tot;
+    float a = max(m.rough * m.rough, 0.002);
+    if (r < wT) { wi = -cosHemi(n); return m.trans * (tot / wT); }
+    if (r < wT + wD) { wi = cosHemi(n); vec3 hv = normalize(wo + wi); return m.albedo * (1.0 - m.metal) * (1.0 - fresnel(F0, max(dot(wo, hv), 0.0))) * (tot / wD); }
+    vec3 hv = sampleGGXh(n, a); wi = reflect(-wo, hv); float nl = dot(n, wi); if (nl <= 0.0) return vec3(0.0);
+    float vh = max(dot(wo, hv), 1e-4), nh = max(dot(n, hv), 1e-4);
+    vec3 F = fresnel(F0, vh);
+    // weight = F * G * vh / (nv * nh)
+    return F * smithG1(nv, a) * smithG1(nl, a) * vh / (nv * nh) * (tot / wS);
+}
+
+// windshield dirt/dust opacity (uv across the glass)
+float glassDirt(vec2 uv, vec3 p) {
+    float med = fbm(p * 60.0, 3);
+    // wiper arcs: pivot points near the bottom edge
+    vec2 q = vec2(uv.x * 1.45, uv.y * 0.75);
+    float r1 = length(q - vec2(0.30, -0.06)), r2 = length(q - vec2(1.02, -0.06));
+    float inArc = max(step(r1, 0.62) * step(0.10, r1), step(r2, 0.62) * step(0.10, r2));
+    float edge = exp(-pow((min(abs(r1 - 0.62), abs(r2 - 0.62))) / 0.006, 2.0));
+    float streak = fbm(vec3(min(r1, r2) * 220.0, atan(q.y + 0.06, q.x - (r1 < r2 ? 0.30 : 1.02)) * 1.5, 0.0), 3);
+    float base = mix(0.045, 0.012 + 0.012 * streak, inArc);
+    return clamp(base * (0.5 + med) + 0.035 * edge * med, 0.0, 0.5);
+}
+
+// dust specks on the glass rendered as analytic out-of-focus (oval) bokeh. pc = where the chief ray crosses the glass (car space)
+float glassBokeh(vec3 pc, float rx, float ry) {
+    const float cell = 0.016; vec2 q = pc.xy / cell; ivec2 ci = ivec2(floor(q)); float acc = 0.0;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        ivec2 c = ci + ivec2(i, j); uint hsh = hashu(uint(c.x) * 7349u + uint(c.y) * 91183u + 5u);
+        if ((hsh & 255u) > 15u) continue;
+        vec2 sp = (vec2(c) + vec2(float((hsh >> 8) & 255u), float((hsh >> 16) & 255u)) / 255.0) * cell;
+        vec2 d = (pc.xy - sp) / vec2(rx, ry); float r = length(d);
+        float str = 0.25 + 1.5 * float((hsh >> 24) & 255u) / 255.0; str *= str;
+        acc += str * (1.0 - smoothstep(0.90, 1.0, r)) * (0.75 + 0.25 * r * r);   // slightly brighter rim like real lens bokeh
+    }
+    return acc;
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= U.res.x || pix.y >= U.res.y) return;
+    vec3 sum = vec3(0.0);
+    float aspect = float(U.res.x) / float(U.res.y);
+    for (int si = 0; si < U.frame.z; si++) {
+        uint sidx = uint(U.frame.y + si);
+        rngState = hashu(uint(pix.x) + 7919u * uint(pix.y)) ^ hashu(uint(U.frame.x) * 9781u + sidx * 6271u + 17u); pcg();
+        float tm = rnd();
+        carP = mix(U.carPos0.xyz, U.carPos1.xyz, tm);
+        vec3 cx = normalize(mix(U.carX0.xyz, U.carX1.xyz, tm)), cy = normalize(mix(U.carY0.xyz, U.carY1.xyz, tm)); vec3 cz = normalize(cross(cx, cy)); cy = cross(cz, cx);
+        carB = mat3(cx, cy, cz);
+        // --- camera ray (anamorphic: barrel distortion stronger horizontally, oval aperture)
+        vec2 jit = vec2(rnd(), rnd());
+        vec2 ndc = (vec2(pix) + jit) / vec2(U.res.xy) * 2.0 - 1.0; ndc.y = -ndc.y / aspect;
+        float r2 = dot(ndc, ndc); float k = U.camZ.w;
+        vec2 sd = ndc * vec2(1.0 + k * r2 + 0.35 * k * r2 * r2, 1.0 + 0.45 * k * r2) / (1.0 + k + 0.35 * k);
+        float thx = U.camX.w;
+        vec3 dc = normalize(vec3(sd.x * thx, sd.y * thx, 1.0));
+        float focus = U.camPos.w; vec3 pf = dc * (focus / dc.z);
+        float ar = U.camY.w; float la = 2.0 * PI * rnd(), lr = sqrt(rnd());
+        vec3 lo = vec3(cos(la) * lr * ar * 0.5, sin(la) * lr * ar, 0.0);
+        dc = normalize(pf - lo);
+        mat3 camB = mat3(U.camX.xyz, U.camY.xyz, U.camZ.xyz);
+        vec3 ro, rd;
+        if (U.misc.x > 0.5) { ro = U.camPos.xyz + camB * lo; rd = camB * dc; }
+        else { ro = carP + carB * (U.camPos.xyz + camB * lo); rd = carB * (camB * dc); }
+
+        vec3 L = vec3(0.0), thr = vec3(1.0); bool spec = true, camPath = true, sunOK = true; int bounce = 0; float pathDist = 0.0;
+        for (int iter = 0; iter < 14; iter++) {
+            Hit h; bool hit = traceScene(ro, rd, 1.0e5, 3u, h);
+            float tEnd = hit ? h.t : 1.0e5;
+            if (camPath && tEnd > 4.0) { vec3 T; vec3 ins = fogMarch(ro, rd, tEnd, T); L += thr * ins; thr *= T; }
+            else if (!camPath && tEnd > 15.0 && hit) { vec2 sg = fogDensity(ro + rd * (tEnd * 0.5), false); vec3 T = exp(-(sg.x * HAZE_EXT + sg.y * MIST_EXT) * tEnd); L += thr * (1.0 - T) * (U.skyAmb.rgb * 0.9 + U.sunE.rgb * 0.02); thr *= T; }
+            if (!hit) {
+                vec3 s = skyEnv(rd); if (spec && sunOK) s += sunDisk(rd);
+                if (!spec) s = min(s, vec3(5.0));
+                L += thr * s; break;
+            }
+            vec3 P = ro + rd * h.t; pathDist += h.t;
+            Mtl m; getMaterial(h, P, rd, pathDist, m);
+            if (U.res.z == 1) { L = m.albedo; break; }
+            if (U.res.z == 2) { L = h.n * 0.5 + 0.5; break; }
+            vec3 ng = h.ng; if (dot(ng, rd) > 0.0) ng = -ng;
+            vec3 n = m.n; if (dot(n, rd) > 0.0) n = -n;
+            float eps = 1.5e-3 + 3.0e-4 * h.t;
+            L += thr * m.emis;
+            if (m.type == T_GLASS) {
+                float c = abs(dot(n, rd)); float F = 0.04 + 0.96 * pow(1.0 - c, 5.0); F = 2.0 * F / (1.0 + F);
+                if (rnd() < F) { rd = reflect(rd, n); ro = P + ng * eps; sunOK = false; continue; }
+                if (h.mat == M_WINDSHIELD) {
+                    float dirt = glassDirt(h.uv, h.pObj);
+                    float mu = dot(rd, U.sunDir.xyz);
+                    vec3 sl = sampleSun(); float vis = occluded(P - ng * 0.01, sl, 1.0e5) ? 0.0 : 1.0;
+                    float ph = 0.7 * hg(mu, 0.82) + 0.3 * hg(mu, 0.3);
+                    L += thr * dirt * (U.sunE.rgb * vis * ph * 0.6 + U.skyAmb.rgb * 0.25);
+                    if (camPath && bounce == 0 && vis > 0.0) { float defoc = abs(1.0 - h.t / U.camPos.w); vec3 pc = h.pObj - (camB * lo) * defoc; L += thr * U.sunE.rgb * ph * 0.045 * glassBokeh(pc, U.camY.w * 0.5 * defoc, U.camY.w * defoc); }
+                    thr *= (1.0 - dirt) * vec3(0.90, 0.94, 0.92);
+                } else thr *= vec3(0.84, 0.89, 0.87);
+                ro = P - ng * eps; continue;
+            }
+            if (m.type == T_MIRROR) { rd = reflect(rd, n); ro = P + ng * eps; thr *= 0.86; camPath = false; sunOK = false; continue; }
+            vec3 wo = -rd;
+            if (m.coat > 0.0) {
+                float c = max(dot(n, wo), 0.0); float F = m.coat * (0.04 + 0.96 * pow(1.0 - c, 5.0));
+                if (h.mat == M_WATER) {   // sun glitter handled analytically with a rough lobe
+                    vec3 sl = sampleSun(); float nl = dot(n, sl);
+                    if (nl > 0.0 && !occluded(P + ng * eps, sl, 1.0e5)) { vec3 hv = normalize(wo + sl); float a = 0.02; L += thr * U.sunE.rgb * (0.02 + 0.98 * pow(1.0 - max(dot(wo, hv), 0.0), 5.0)) * min(ggxD(max(dot(n, hv), 0.0), a), 3000.0) * 0.25 / max(dot(n, wo), 0.05); }
+                }
+                if (rnd() < F) { vec3 nc = h.mat == M_PAINT ? sampleGGXh(n, 0.0035) : n; rd = reflect(rd, nc); if (dot(rd, ng) < 0.0) rd = reflect(rd, ng); ro = P + ng * eps; spec = (h.mat != M_WATER); if (!camPath) sunOK = false; camPath = false; continue; }
+            }
+            // direct sun
+            {
+                vec3 sl = sampleSun(); vec3 f = evalBSDF(m, n, wo, sl);
+                if (lum(f) > 1e-7) { float sgn = dot(sl, ng) > 0.0 ? 1.0 : -1.0; if (!occluded(P + ng * (eps * sgn), sl, 1.0e5)) { vec3 c = thr * f * U.sunE.rgb; if (bounce > 0) c = min(c, vec3(20.0)); L += c; } }
+            }
+            bounce++; if (bounce > U.res.w) break;
+            vec3 wi; vec3 wgt = sampleBSDF(m, n, wo, wi);
+            if (lum(wgt) <= 0.0) break;
+            thr *= min(wgt, vec3(4.0));
+            float sgn = dot(wi, ng) > 0.0 ? 1.0 : -1.0;
+            ro = P + ng * (eps * sgn); rd = wi; spec = false; camPath = false;
+            if (bounce >= 2) { float q = clamp(max(thr.r, max(thr.g, thr.b)), 0.05, 1.0); if (rnd() > q) break; thr /= q; }
+        }
+        if (any(isnan(L)) || any(isinf(L))) L = vec3(0.0);
+        sum += min(L, vec3(60000.0));
+    }
+    vec4 prev = imageLoad(accum, pix);
+    imageStore(accum, pix, prev + vec4(sum, float(U.frame.z)));
+}

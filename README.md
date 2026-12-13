@@ -19,6 +19,7 @@
 | 執行 | 代理 | 時間 | 渲染器 | 成片 | 觀察 |
 |---|---|---|---|---|---|
 | [gpt-6.3-astra-persistent](runs/gpt-6.3-astra-persistent/) | Codex CLI 0.177.3 | 6 h 00 m | C++20 + Vulkan compute＋硬體光線查詢；渲染器約 6,100 行（C++ 4,284＋shader 1,849），另有音效、調色與檢查約 2,700 行 | 4096×1716、24 fps、960 格，附合成音效；[2K 預覽](https://github.com/ammosu/forest-drive-bench/releases/download/gpt-6.3-astra-persistent/forest-drive-gpt-6.3-astra-2k.mp4)（90 MB）／[4K](https://github.com/ammosu/forest-drive-bench/releases/download/gpt-6.3-astra-persistent/forest-drive-gpt-6.3-astra-4k.mp4)（745 MB） | 畫面乾淨、細節多，變形鏡頭光帶與湖面反射完整 |
+| [claude-fable-5-2](runs/claude-fable-5-2/) | Claude Code 2.1.346（`claude -p`＋[`run-claude.sh`](harness/run-claude.sh) 續跑） | 5 h 02 m（第 183 分鐘自己收工，叫回後再做 117 分鐘） | C++ + Vulkan compute＋硬體光線查詢，約 2,000 行 | 3840×1608、24 fps、960 格，附合成音效；[2K 預覽](https://github.com/ammosu/forest-drive-bench/releases/download/claude-fable-5-2/forest-drive-claude-fable-5-2-2k.mp4)（87 MB）／[4K](https://github.com/ammosu/forest-drive-bench/releases/download/claude-fable-5-2/forest-drive-claude-fable-5-2-4k.mp4)（512 MB） | 遠山、湖、白楊落葉與雁群，光感好；約 73 分鐘就定稿開始算最終版，剩下時間多在算圖 |
 
 每個執行的資料夾都有原始碼、`NOTES.md`（製作紀錄與重建方式）、`cover.jpg`，以及 `frames.jpg`（每 5 秒抽一格）。
 
