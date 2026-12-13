@@ -23,6 +23,8 @@
 
 每個執行的資料夾都有原始碼、`NOTES.md`（製作紀錄與重建方式）、`cover.jpg`，以及 `frames.jpg`（每 5 秒抽一格）。
 
+**額度**：gpt-6.3-astra-persistent 是用 ChatGPT Plus 方案跑的，這一輪 6 小時吃掉每週使用量約 82%。
+
 **硬體**：RTX 4090（24 GB，與桌面和其他服務共用，限制在 12 GB 內）、28 執行緒 CPU、Linux。
 
 ## 自己跑一次
